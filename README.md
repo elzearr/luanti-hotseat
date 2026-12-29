@@ -144,3 +144,7 @@ once per session:
   (branch `gamepad-menu-nav`) and re-run `start`; the script writes
   `gamepad_unfocused_input = true` into `$STATE_DIR/client.conf` and passes
   `--config` to both clients.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
