@@ -76,6 +76,22 @@ make                          # build lib/block_input_dev.so (once)
 State (per-player HOMEs, logs, pidfiles) lives under
 `~/.config/luanti-hotseat/` by default. Nothing outside it is touched.
 
+### One-shot installer (builds all three repos)
+
+`install.sh` builds and verifies the entire solution in one pass — engine,
+shim, and harness — with a whiptail TUI (or `--yes` for unattended):
+
+```sh
+./install.sh              # TUI: pick the steps (prereqs / engine / shim / harness / verify)
+./install.sh --yes        # run everything, no prompts
+./install.sh --check      # prerequisite scan only
+./install.sh --yes --fresh  # wipe the engine build/ first (full rebuild)
+```
+
+It scans prerequisites, builds `luanti-engine/bin/luanti`, the shim, and the
+padpuppet tools, then runs the engine unit tests, the focusnavigator suite, and
+a vpad lifecycle smoke. Per-step logs land in `~/.cache/luanti-solution/`.
+
 ## Configuration (`hotseat.conf`)
 
 | Key | Meaning |
