@@ -7,9 +7,11 @@ player 2's gamepad drives client 2. **One screen is enough** — side-by-side
 windows on a wide monitor is the validated setup (tested 2026-12-29, CEO);
 a second monitor is optional, not required.
 
-Part of the Luanti local-multiplayer setup, alongside:
+Part of the Luanti gamepad solution, alongside:
 
-- **luanti-engine** — the engine fork with gamepad menu navigation (FocusNavigator)
+- **luanti-engine** (branch `gamepad-menu-nav`) — the patched engine with
+  gamepad menu navigation (FocusNavigator) and `gamepad_unfocused_input`;
+  see its `doc/gamepad-menu-nav.md`.
 - **padpuppet** — the virtual-gamepad test harness used to verify the navigation
 
 ## How it works
