@@ -3,8 +3,9 @@
 Two players, one machine: **start one server, launch Luanti twice with the
 right options.** Each client gets its own player identity (separate `HOME`)
 and its own isolated input devices — player 1's gamepad drives client 1,
-player 2's gamepad drives client 2. Two monitors = one client per screen;
-one wide screen = side-by-side windows.
+player 2's gamepad drives client 2. **One screen is enough** — side-by-side
+windows on a wide monitor is the validated setup (tested 2026-12-29, CEO);
+a second monitor is optional, not required.
 
 Part of the Luanti local-multiplayer setup, alongside:
 
@@ -92,11 +93,13 @@ State (per-player HOMEs, logs, pidfiles) lives under
 KWin (Wayland) ignores position requests from clients, so arrange windows
 once per session:
 
-- **Two monitors:** move each window to its screen (window menu / Meta+drag),
-  or set a KWin window rule per client (System Settings → Window Management).
-  A rule keyed on the window title/class persists across restarts.
-- **One wide screen** (current setup: 3440×1440): side-by-side windowed
-  clients work as-is.
+- **One wide screen (validated setup: 3440×1440):** side-by-side windowed
+  clients work as-is — no arrangement needed. **A second monitor is not
+  required**; this is how it was tested and confirmed working.
+- **Two monitors (optional):** move each window to its screen (window menu /
+  Meta+drag), or set a KWin window rule per client (System Settings → Window
+  Management). A rule keyed on the window title/class persists across
+  restarts.
 - `POST_LAUNCH` runs after both clients are up — plug in a window-mover there
   if you install `wmctrl`/`xdotool` later.
 - `./luanti-hotseat list` shows the xrandr view; note it is the Xwayland view
@@ -117,8 +120,13 @@ once per session:
 - `wait_port` detects the UDP listener via `ss` (Luanti is UDP-only — TCP
   probes never match; log-line fallback included).
 - `list`, `start --dry-run` (both modes), `status`, `stop` exercised.
-- NOT yet exercised: two simultaneous GUI clients on real pads — needs the
-  CEO at the keyboard (connect both pads, fill BLOCKS, `start`).
+- **Two simultaneous GUI clients on real pads: DONE 2026-12-29** — server +
+  Player1 + Player2 joined (Mineclonia, loopback UDP); SDL-level isolation per
+  player env (P1 sees only `Xbox 360 Controller`, P2 only `Flydigi Vader 4
+  Pro`); CEO confirmed both pads drive their own client, including with the
+  other window focused ("OBA PADY DZIALAJA"). This required the engine fix
+  `gamepad_unfocused_input` (luanti-engine `c5c942c48`) — see "How it works"
+  item 2.
 
 ## Troubleshooting
 
@@ -131,3 +139,8 @@ once per session:
   variant of that pad; run `list` and block every variant.
 - **A pad is invisible to its own client** — you blocked too much; BLOCKS
   must contain only the OTHER player's devices.
+- **Pads only work in the focused window** — the engine build predates
+  `gamepad_unfocused_input`, or `client.conf` is missing. Rebuild the engine
+  (branch `gamepad-menu-nav`) and re-run `start`; the script writes
+  `gamepad_unfocused_input = true` into `$STATE_DIR/client.conf` and passes
+  `--config` to both clients.
