@@ -43,7 +43,12 @@ Three mechanisms, all proven on this machine:
    other player's devices. Verified with padpuppet's `sdl_test.py`:
    blocked name → `joysticks visible: 0`; unrelated name → pad survives.
    `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` lets each client read its pad
-   even when its window is not focused.
+   even when its window is not focused (verified with a two-window SDL probe:
+   gamepad events arrive with `INPUT_FOCUS=NO`). The engine additionally
+   clears *all* input state when a window loses focus, so the script passes
+   each client `--config` with `gamepad_unfocused_input = true` — a setting
+   in the patched luanti-engine build that keeps gamepad state alive while
+   unfocused (keyboard/mouse are unaffected; they cannot arrive unfocused).
 3. **Keyboard/mouse follow window focus.** X11/Wayland deliver kbd/mouse only
    to the focused window, so the two players share keyboard/mouse through
    focus alone; pads are the hard-isolated part. To make a pad-only client,
@@ -72,7 +77,7 @@ State (per-player HOMEs, logs, pidfiles) lives under
 
 | Key | Meaning |
 |---|---|
-| `LUANTI_BIN` | `luanti` (system 5.18.1) or a dev build path |
+| `LUANTI_BIN` | **must** be a patched luanti-engine dev build (default: `~/Projects/luanti-engine/bin/luanti`) — it adds `gamepad_unfocused_input` (pads work while the window is unfocused) and gamepad menu nav; the system 5.18.1 package has neither |
 | `GAME` | **required** — game id (`luanti --gameid list`); the dedicated server refuses to start without it |
 | `WORLD` | world name under the server's HOME; auto-created on first start; empty = no world arg |
 | `PORT` | loopback UDP port (default 30000) |
