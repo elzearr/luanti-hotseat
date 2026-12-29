@@ -78,8 +78,9 @@ State (per-player HOMEs, logs, pidfiles) lives under
 
 ### One-shot installer (builds all three repos)
 
-`install.sh` builds and verifies the entire solution in one pass — engine,
-shim, and harness — with a whiptail TUI (or `--yes` for unattended):
+`install.sh` is the **single installer for the whole solution** — it builds and
+verifies all three repos (engine, harness, hotseat) in one pass, with a
+whiptail TUI (or `--yes` for unattended):
 
 ```sh
 ./install.sh              # TUI: pick the steps (prereqs / engine / shim / harness / verify)
