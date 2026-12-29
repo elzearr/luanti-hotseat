@@ -91,7 +91,8 @@ whiptail TUI (or `--yes` for unattended):
 
 It scans prerequisites, builds `luanti-engine/bin/luanti`, the shim, and the
 padpuppet tools, then runs the engine unit tests, the focusnavigator suite, and
-a vpad lifecycle smoke. Per-step logs land in `~/.cache/luanti-solution/`.
+a vpad lifecycle smoke. Per-step logs land in
+`${XDG_CACHE_HOME:-~/.cache}/luanti-solution/`.
 
 ## Configuration (`hotseat.conf`)
 

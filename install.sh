@@ -15,15 +15,22 @@
 # Usage:
 #   ./install.sh                     # TUI: pick steps, then run
 #   ./install.sh --yes               # run everything, no prompts
+#   ./install.sh --all               # alias for --yes
 #   ./install.sh --check             # prerequisite scan only
 #   ./install.sh --engine --harness  # specific steps
 #   ./install.sh --yes --fresh       # wipe engine build/ first (full rebuild)
+#   ./install.sh --version           # print version and exit
 #
 # Env overrides: ENGINE_DIR, HOTSEAT_DIR, PADPUPPET_DIR, JOBS.
 
 set -u
 
-VERSION="1.0.0"
+if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
+	echo "install.sh needs bash >= 4 (found ${BASH_VERSION:-unknown})" >&2
+	exit 1
+fi
+
+VERSION="1.1.0"
 
 # --------------------------------------------------------------------------
 # Defaults & globals
@@ -38,13 +45,22 @@ LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/luanti-solution"
 ENGINE_BRANCH="gamepad-menu-nav"
 
 STEPS=(check engine hotseat harness verify)
-declare -A STATUS          # step -> ok|fail|skip|warn
+declare -A STEP_DESC=(
+	[check]="Prerequisite scan (toolchain, SDL2, X11)"
+	[engine]="Build patched engine -> bin/luanti"
+	[hotseat]="Build hotseat orchestrator + input shim"
+	[harness]="Build padpuppet virtual-gamepad tools"
+	[verify]="Unit tests + focusnavigator + vpad smoke"
+)
+declare -A STATUS          # step -> ok|fail|skip
 declare -A ELAPSED         # step -> seconds
 FRESH=0
 YES=0
 NO_TUI=0
 SELECTED=()
 FAILURES=0
+VPAD_PID=""                # vpad smoke: live child pid (removed by trap)
+VPAD_TMP=""                # vpad smoke: temp dir (removed by trap)
 
 mkdir -p "$LOG_DIR"
 
@@ -57,10 +73,10 @@ else
 	C_G=""; C_R=""; C_Y=""; C_B=""; C_0=""
 fi
 
-ok()   { printf '%s  [ OK ]%s %s\n' "$C_G" "$C_0" "$*"; }
-warn() { printf '%s[WARN]%s %s\n' "$C_Y" "$C_0" "$*"; }
-bad()  { printf '%s[FAIL]%s %s\n' "$C_R" "$C_0" "$*"; }
-head() { printf '\n%s== %s ==%s\n' "$C_B" "$*" "$C_0"; }
+ok()      { printf '%s  [ OK ]%s %s\n' "$C_G" "$C_0" "$*"; }
+warn()    { printf '%s[WARN]%s %s\n' "$C_Y" "$C_0" "$*"; }
+bad()     { printf '%s[FAIL]%s %s\n' "$C_R" "$C_0" "$*"; }
+section() { printf '\n%s== %s ==%s\n' "$C_B" "$*" "$C_0"; }
 
 # tail a step log on failure so the user sees why without opening the file
 show_log_tail() {
@@ -69,12 +85,6 @@ show_log_tail() {
 	printf '%s---- last %s lines of %s ----%s\n' "$C_R" "$n" "$log" "$C_0"
 	tail -n "$n" "$log" | sed 's/^/    /'
 	printf '%s--------------------------------%s\n' "$C_R" "$C_0"
-}
-
-# run a command with output captured to a log file
-quiet_run() {
-	local log="$1"; shift
-	"$@" >>"$log" 2>&1
 }
 
 # --------------------------------------------------------------------------
@@ -93,7 +103,7 @@ step_check() {
 		else warn "$1 — $3 (optional)"; fi
 	}
 
-	head "Prerequisites"
+	section "Prerequisites"
 	need "cmake"        "command -v cmake"            "install cmake"
 	need "C compiler"   "command -v cc || command -v gcc" "install a C/C++ toolchain"
 	need "make"         "command -v make"             "install make"
@@ -112,10 +122,11 @@ step_check() {
 	fi
 
 	# repo presence (warnings here; the build steps fail hard if truly wrong)
-	local d
-	for d in "$ENGINE_DIR" "$HOTSEAT_DIR" "$PADPUPPET_DIR"; do
+	local d vname pair
+	for pair in "ENGINE_DIR:$ENGINE_DIR" "HOTSEAT_DIR:$HOTSEAT_DIR" "PADPUPPET_DIR:$PADPUPPET_DIR"; do
+		vname="${pair%%:*}"; d="${pair#*:}"
 		if [ -d "$d" ]; then ok "repo present: $d"
-		else warn "repo not found: $d (set ${d##*/}_DIR or clone it)"; fi
+		else warn "repo not found: $d (set $vname or clone it)"; fi
 	done
 
 	if [ "$fails" -gt 0 ]; then
@@ -131,7 +142,7 @@ step_check() {
 # --------------------------------------------------------------------------
 step_engine() {
 	local log="$LOG_DIR/engine.log"
-	head "Engine build ($ENGINE_DIR)"
+	section "Engine build ($ENGINE_DIR)"
 
 	if [ ! -d "$ENGINE_DIR" ]; then
 		bad "engine repo not found: $ENGINE_DIR (set ENGINE_DIR)"
@@ -156,7 +167,7 @@ step_engine() {
 	fi
 
 	if [ "$FRESH" = 1 ] && [ -d "$ENGINE_DIR/build" ]; then
-		head "Removing old build/ (--fresh)"
+		section "Removing old build/ (--fresh)"
 		rm -rf "$ENGINE_DIR/build" || { bad "could not remove build/"; return 1; }
 	fi
 
@@ -190,7 +201,7 @@ step_engine() {
 # --------------------------------------------------------------------------
 step_hotseat() {
 	local log="$LOG_DIR/hotseat.log"
-	head "Hotseat + input shim ($HOTSEAT_DIR)"
+	section "Hotseat + input shim ($HOTSEAT_DIR)"
 
 	if [ ! -d "$HOTSEAT_DIR" ]; then
 		bad "hotseat repo not found: $HOTSEAT_DIR (set HOTSEAT_DIR)"
@@ -222,7 +233,7 @@ step_hotseat() {
 # --------------------------------------------------------------------------
 step_harness() {
 	local log="$LOG_DIR/harness.log"
-	head "padpuppet harness ($PADPUPPET_DIR)"
+	section "padpuppet harness ($PADPUPPET_DIR)"
 
 	if [ ! -d "$PADPUPPET_DIR" ]; then
 		bad "harness repo not found: $PADPUPPET_DIR (set PADPUPPET_DIR)"
@@ -245,8 +256,13 @@ step_harness() {
 # Step 5: verification
 # --------------------------------------------------------------------------
 step_verify() {
-	head "Verification"
+	section "Verification"
 	local rc=0
+
+	if [ ! -x "$ENGINE_DIR/bin/luanti" ]; then
+		bad "engine binary missing: $ENGINE_DIR/bin/luanti — run the engine step first"
+		return 1
+	fi
 
 	# 5a: engine unit tests
 	local log="$LOG_DIR/verify-unittests.log"
@@ -277,11 +293,23 @@ step_verify() {
 	# 5d: vpad lifecycle smoke (needs /dev/uinput)
 	if [ -w /dev/uinput ] && [ -x "$PADPUPPET_DIR/bin/vpad" ]; then
 		printf '  vpad lifecycle smoke... '
+		# Cleanup on ANY exit path (success, failure, Ctrl-C, kill) so a
+		# killed installer can never orphan the virtual pad or its temp dir.
+		vpad_cleanup() {
+			[ -n "${VPAD_PID:-}" ] && kill "$VPAD_PID" 2>/dev/null
+			[ -n "${VPAD_TMP:-}" ] && rm -rf "$VPAD_TMP"
+			return 0
+		}
+		trap vpad_cleanup EXIT
+		local base="${TMPDIR:-/tmp}"
+		[ -d /tmp/opencode ] || mkdir -p /tmp/opencode 2>/dev/null || base="/tmp"
 		local tmpd fifo vpid i
-		tmpd="$(mktemp -d /tmp/opencode/vpad-smoke.XXXXXX)" || tmpd="/tmp/vpad-smoke.$$"
-		mkdir -p "$tmpd"; fifo="$tmpd/cmd"; mkfifo -m 600 "$fifo"
+		tmpd="$(mktemp -d "$base/vpad-smoke.XXXXXX")" || { tmpd="$base/vpad-smoke.$$"; mkdir -p "$tmpd"; }
+		VPAD_TMP="$tmpd"
+		fifo="$tmpd/cmd"; mkfifo -m 600 "$fifo"
 		"$PADPUPPET_DIR/bin/vpad" "$fifo" >"$tmpd/vpad.log" 2>&1 &
 		vpid=$!
+		VPAD_PID="$vpid"
 		sleep 0.5
 		if kill -0 "$vpid" 2>/dev/null; then
 			timeout 5 sh -c "echo 'press 304' > '$fifo'" 2>/dev/null || true
@@ -300,6 +328,8 @@ step_verify() {
 		else
 			bad "vpad failed to start"; show_log_tail "$tmpd/vpad.log" 10; rc=1
 		fi
+		VPAD_PID=""; VPAD_TMP=""   # disarm the trap ...
+		trap - EXIT                # ... the normal path cleans up explicitly
 		rm -rf "$tmpd"
 	else
 		warn "vpad smoke skipped (/dev/uinput not writable or vpad not built)"
@@ -327,14 +357,13 @@ run_step() {
 }
 
 summary() {
-	head "Summary"
+	section "Summary"
 	local s
 	for s in "${STEPS[@]}"; do
 		local st="${STATUS[$s]:-skip}" el="${ELAPSED[$s]:--}" color="$C_0"
 		case "$st" in
 			ok)   color="$C_G" ;;
 			fail) color="$C_R" ;;
-			warn) color="$C_Y" ;;
 		esac
 		printf '  %s%-10s%s %-5s %ss\n' "$color" "$s" "$C_0" "$st" "$el"
 	done
@@ -351,7 +380,9 @@ summary() {
 # Arg parsing
 # --------------------------------------------------------------------------
 usage() {
-	sed -n '2,25p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+	# print the header comment block (everything after the shebang, up to the
+	# first non-comment line) — robust against header edits
+	awk 'NR>1 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"
 }
 
 declare -a FLAG_STEPS=()
@@ -366,7 +397,10 @@ while [ $# -gt 0 ]; do
 		--harness)       FLAG_STEPS+=(harness) ;;
 		--verify)        FLAG_STEPS+=(verify) ;;
 		--fresh)         FRESH=1 ;;
-		--jobs)          shift; JOBS="${1:-$JOBS}" ;;
+		--jobs)          shift; JOBS="${1:-$JOBS}"
+			case "$JOBS" in
+				''|*[!0-9]*|0) echo "--jobs: need a positive integer, got '$JOBS'" >&2; exit 2 ;;
+			esac ;;
 		--engine-dir)    shift; ENGINE_DIR="${1:-$ENGINE_DIR}" ;;
 		--hotseat-dir)   shift; HOTSEAT_DIR="${1:-$HOTSEAT_DIR}" ;;
 		--harness-dir)   shift; PADPUPPET_DIR="${1:-$PADPUPPET_DIR}" ;;
@@ -375,6 +409,21 @@ while [ $# -gt 0 ]; do
 		*)               echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
 	esac
 	shift
+done
+
+# Normalize repo dirs: non-empty and absolute, so `rm -rf "$ENGINE_DIR/build"`
+# (the --fresh path) can never resolve against the CWD; resolve symlinks/..
+# when the path already exists.
+norm_var=""
+for norm_var in ENGINE_DIR HOTSEAT_DIR PADPUPPET_DIR; do
+	d="${!norm_var}"
+	[ -n "$d" ] || { echo "$norm_var: empty path" >&2; exit 2; }
+	case "$d" in
+		/*) ;;
+		 *)  d="$PWD/$d" ;;
+	esac
+	[ -d "$d" ] && d="$(cd "$d" && pwd -P)"
+	printf -v "$norm_var" '%s' "$d"
 done
 
 # --------------------------------------------------------------------------
@@ -409,15 +458,13 @@ else
 		SELECTED=("${STEPS[@]}")
 	else
 		sel=""; whiptail_rc=0
-		if sel="$(whiptail --separate-output \
-			--checklist "Luanti Solution Installer — pick steps (space=toggle, enter=run)" \
-			20 78 8 \
-			"check"   "Prerequisite scan (toolchain, SDL2, X11)" ON \
-			"engine"  "Build patched engine -> bin/luanti" ON \
-			"hotseat" "Build hotseat orchestrator + input shim" ON \
-			"harness" "Build padpuppet virtual-gamepad tools" ON \
-			"verify"  "Unit tests + focusnavigator + vpad smoke" ON \
-			)"; then
+		wt_args=(--separate-output
+			--checklist "Luanti Solution Installer — pick steps (space=toggle, enter=run)"
+			20 78 8)
+		for s in "${STEPS[@]}"; do
+			wt_args+=("$s" "${STEP_DESC[$s]}" ON)
+		done
+		if sel="$(whiptail "${wt_args[@]}")"; then
 			whiptail_rc=0
 		else
 			whiptail_rc=$?
@@ -445,6 +492,11 @@ else
 fi
 
 for s in "${SELECTED[@]}"; do
+	if [ "$s" = "verify" ] && [ "${STATUS[engine]:-}" = "fail" ]; then
+		warn "verify: skipped — engine build failed"
+		STATUS[verify]=skip
+		continue
+	fi
 	run_step "$s"
 done
 
