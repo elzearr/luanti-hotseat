@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+#
+# luanti-hotseat — two players, one machine.
+#
+# The setup: start ONE server, then launch luanti TWICE with the right
+# options — each client gets its own HOME (player identity + config) and its
+# own isolated input devices (via the block_input_dev.so LD_PRELOAD shim),
+# so player 1's pad drives client 1 and player 2's pad drives client 2.
+# Two monitors = one client per screen; one wide screen = side-by-side.
+#
+# Usage:
+#   luanti-hotseat list              show monitors + input devices (fill the conf)
+#   luanti-hotseat start [--dry-run] server + both clients
+#   luanti-hotseat stop              stop what we started (pidfiles only)
+#   luanti-hotseat status            what is running
+#
+# Safety rules (inherited from the padpuppet harness):
+#   - one instance per player HOME; never start while a pidfile is alive
+#   - stop kills ONLY pids recorded in our pidfiles; never pkill luanti
+#   - logs and pidfiles live under STATE_DIR; nothing else is touched
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="${HOTSEAT_CONF:-$DIR/hotseat.conf}"
+
+# ---------------------------------------------------------------- config ----
+load_conf() {
+	[[ -f "$CONF" ]] || { echo "luanti-hotseat: no config at $CONF" >&2; exit 1; }
+	# shellcheck disable=SC1090
+	source "$CONF"
+	: "${LUANTI_BIN:=luanti}"
+	: "${GAME:=}"
+	: "${WORLD:=hotseat}"
+	: "${PORT:=30000}"
+	: "${MODE:=server}"
+	: "${P1_NAME:=Player1}"
+	: "${P1_BLOCKS:=}"
+	: "${P2_NAME:=Player2}"
+	: "${P2_BLOCKS:=}"
+	: "${STATE_DIR:=$HOME/.config/luanti-hotseat}"
+	: "${POST_LAUNCH:=}"
+}
+
+# Resolve the input-blocking shim: prefer our vendored build, fall back to
+# the copy in ~/.local/bin. Empty string = no shim available.
+resolve_shim() {
+	local local_so="$DIR/lib/block_input_dev.so"
+	local fallback="$HOME/.local/bin/block_input_dev.so"
+	if [[ -f "$local_so" ]]; then
+		echo "$local_so"
+	elif [[ -f "$fallback" ]]; then
+		echo "$fallback"
+	else
+		echo ""
+	fi
+}
+
+# --------------------------------------------------------------- list ------
+cmd_list() {
+	echo "== monitors (xrandr; note: under KWin Wayland this is the Xwayland view)"
+	if command -v xrandr >/dev/null 2>&1; then
+		xrandr --listmonitors || true
+	else
+		echo "  xrandr not found"
+	fi
+	echo
+	echo "== input devices (sysfs names — use the Name= substring in P1_BLOCKS/P2_BLOCKS)"
+	awk '
+		/^N: Name=/ { name=$0; sub(/^N: Name="/, "", name); sub(/"$/, "", name) }
+		/^H: Handlers=/ {
+			h=$0; sub(/^H: Handlers=/, "", h)
+			role=""
+			if (h ~ /(^| )js[0-9]/)         role="JOYSTICK"
+			else if (h ~ /(^| )mouse[0-9]/) role="mouse"
+			else if (h ~ /(^| )kbd/)        role="kbd"
+			if (role != "") printf "  [%-8s] %s   (%s)\n", role, name, h
+		}
+	' /proc/bus/input/devices
+	echo
+	echo "  NOTE: one physical pad can appear under several names (e.g. 'GameSir ...'"
+	echo "  and 'Microsoft X-Box 360 pad' when it is in XInput mode). BLOCK_INPUT_NAMES"
+	echo "  matches case-insensitive substrings; list every name variant of the"
+	echo "  OTHER player's devices in the BLOCKS value."
+}
+
+# -------------------------------------------------------------- helpers ----
+udp_port_open() { # udp_port_open <port>
+	command -v ss >/dev/null 2>&1 && ss -lunH "sport = :$1" 2>/dev/null | grep -q .
+}
+
+# Luanti's game protocol is UDP-only — /dev/tcp probes never match. Check a
+# UDP listener via ss; fall back to the server's "listening on" log line.
+wait_port() { # wait_port <port> <logfile> <timeout_s>
+	local port="$1" log="$2" timeout="$3" i=0
+	while (( i < timeout * 2 )); do
+		if command -v ss >/dev/null 2>&1 && ss -lunH "sport = :$port" 2>/dev/null | grep -q .; then
+			return 0
+		fi
+		if [[ -f "$log" ]] && grep -q "listening on" "$log"; then
+			return 0
+		fi
+		sleep 0.5
+		((i++))
+	done
+	return 1
+}
+
+# Games live in $HOME/.minetest/games. Each player/server gets its own HOME
+# (identity + config isolation), so expose the real games dir there via a
+# symlink — games are shared content, not player state.
+link_games() { # link_games <state_dir-subpath>
+	local mm="$STATE_DIR/$1/.minetest" src="$HOME/.minetest/games"
+	mkdir -p "$mm"
+	if [[ -d "$src" && ! -e "$mm/games" ]]; then
+		ln -s "$src" "$mm/games"
+	elif [[ -L "$mm/games" && ! -e "$mm/games" ]]; then
+		rm -f "$mm/games"
+		echo "luanti-hotseat: warning: stale games symlink in $1 removed" >&2
+	fi
+}
+
+# -------------------------------------------------------------- start ------
+cmd_start() {
+	local dry=0
+	[[ "${1:-}" == "--dry-run" ]] && dry=1
+
+	load_conf
+
+	# one instance at a time (safety rule)
+	local who pid
+	for who in p1 p2 server; do
+		pid="$STATE_DIR/$who.pid"
+		if [[ -f "$pid" ]] && kill -0 "$(cat "$pid")" 2>/dev/null; then
+			echo "luanti-hotseat: $who already running (pid $(cat "$pid")); run 'stop' first" >&2
+			exit 1
+		fi
+	done
+
+	command -v "$LUANTI_BIN" >/dev/null 2>&1 || [[ -x "$LUANTI_BIN" ]] || {
+		echo "luanti-hotseat: LUANTI_BIN '$LUANTI_BIN' not found" >&2; exit 1; }
+
+	[[ -n "$GAME" ]] || {
+		echo "luanti-hotseat: GAME is empty — set GAME in $CONF (luanti --gameid list)" >&2
+		exit 1; }
+
+	local shim; shim="$(resolve_shim)"
+	if [[ -n "$P1_BLOCKS$P2_BLOCKS" && -z "$shim" ]]; then
+		echo "luanti-hotseat: BLOCKS set but no block_input_dev.so — run 'make' in $DIR" >&2
+		exit 1
+	fi
+
+	mkdir -p "$STATE_DIR/p1" "$STATE_DIR/p2"
+	if [[ "$MODE" == "server" ]]; then mkdir -p "$STATE_DIR/server"; fi
+	link_games p1
+	link_games p2
+	if [[ "$MODE" == "server" ]]; then link_games server; fi
+
+	# ---- per-player env -----------------------------------------------------
+	local p1_env=(HOME="$STATE_DIR/p1" SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1)
+	local p2_env=(HOME="$STATE_DIR/p2" SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1)
+	[[ -n "$P1_BLOCKS" ]] && p1_env+=(LD_PRELOAD="$shim" BLOCK_INPUT_NAMES="$P1_BLOCKS")
+	[[ -n "$P2_BLOCKS" ]] && p2_env+=(LD_PRELOAD="$shim" BLOCK_INPUT_NAMES="$P2_BLOCKS")
+
+	# ---- per-player args ----------------------------------------------------
+	local p1_args p2_args=(--address 127.0.0.1 --port "$PORT" --name "$P2_NAME")
+	if [[ "$MODE" == "host" ]]; then
+		p1_args=(--name "$P1_NAME" --port "$PORT")
+		if [[ -n "$WORLD" ]]; then
+			p1_args+=(--go --world "$STATE_DIR/p1/.minetest/worlds/$WORLD")
+		fi
+		[[ -n "$GAME" ]] && p1_args+=(--gameid "$GAME")
+	else
+		p1_args=(--address 127.0.0.1 --port "$PORT" --name "$P1_NAME")
+	fi
+
+	# ---- launch --------------------------------------------------------------
+	echo "== hotseat config: MODE=$MODE WORLD='$WORLD' GAME='$GAME' PORT=$PORT"
+	if [[ "$MODE" == "server" ]]; then
+		local srv_args=(--server --port "$PORT")
+		[[ -n "$GAME"  ]] && srv_args+=(--gameid "$GAME")
+		[[ -n "$WORLD" ]] && srv_args+=(--world "$STATE_DIR/server/.minetest/worlds/$WORLD")
+		echo "== starting dedicated server"
+		printf '  + HOME=%s %s %s\n' "$STATE_DIR/server" "$LUANTI_BIN" "${srv_args[*]}"
+		if (( ! dry )); then
+			env "HOME=$STATE_DIR/server" "$LUANTI_BIN" "${srv_args[@]}" \
+				>"$STATE_DIR/server.log" 2>&1 &
+			echo $! > "$STATE_DIR/server.pid"
+			echo "   server pid $(cat "$STATE_DIR/server.pid") (log: $STATE_DIR/server.log)"
+			echo "   waiting for port $PORT ..."
+			wait_port "$PORT" "$STATE_DIR/server.log" 90 || {
+				echo "luanti-hotseat: server never opened port $PORT — check $STATE_DIR/server.log" >&2
+				exit 1; }
+		fi
+	fi
+
+	echo "== starting player 1 ($P1_NAME)"
+	printf '  + env: %s\n' "${p1_env[*]}"
+	printf '  + %s %s\n' "$LUANTI_BIN" "${p1_args[*]}"
+	echo "== starting player 2 ($P2_NAME)"
+	printf '  + env: %s\n' "${p2_env[*]}"
+	printf '  + %s %s\n' "$LUANTI_BIN" "${p2_args[*]}"
+
+	if (( dry )); then
+		echo "(dry run — nothing launched)"
+		return 0
+	fi
+
+	env "${p1_env[@]}" "$LUANTI_BIN" "${p1_args[@]}" >"$STATE_DIR/p1.log" 2>&1 &
+	echo $! > "$STATE_DIR/p1.pid"
+	echo "   P1 pid $(cat "$STATE_DIR/p1.pid") (log: $STATE_DIR/p1.log)"
+
+	if [[ "$MODE" == "host" && -n "$WORLD" ]]; then
+		echo "   waiting for P1's game server on port $PORT (up to 90 s) ..."
+		wait_port "$PORT" "$STATE_DIR/p1.log" 90 || {
+			echo "luanti-hotseat: P1 server never opened port $PORT — check $STATE_DIR/p1.log" >&2
+			exit 1; }
+	fi
+
+	env "${p2_env[@]}" "$LUANTI_BIN" "${p2_args[@]}" >"$STATE_DIR/p2.log" 2>&1 &
+	echo $! > "$STATE_DIR/p2.pid"
+	echo "   P2 pid $(cat "$STATE_DIR/p2.pid") (log: $STATE_DIR/p2.log)"
+
+	echo
+	echo "== hotseat up."
+	echo "   P1: $P1_NAME  (blocked inputs: '${P1_BLOCKS:-none}')"
+	echo "   P2: $P2_NAME  (blocked inputs: '${P2_BLOCKS:-none}')"
+	echo
+	echo "   Placement (KWin Wayland ignores position requests — arrange once):"
+	echo "     - two monitors: move each window to its screen, or set a KWin"
+	echo "       window rule per client (System Settings > Window Management)"
+	echo "     - single wide screen: side-by-side windowed works as-is"
+	echo "   Keyboard/mouse follow window focus; gamepads are hard-isolated per client."
+	if [[ -n "$POST_LAUNCH" ]]; then
+		echo "   POST_LAUNCH: $POST_LAUNCH"
+		bash -c "$POST_LAUNCH" || true
+	fi
+}
+
+# --------------------------------------------------------------- stop ------
+cmd_stop() {
+	load_conf
+	local who pid p i
+	for who in p1 p2 server; do
+		pid="$STATE_DIR/$who.pid"
+		[[ -f "$pid" ]] || continue
+		p="$(cat "$pid")"
+		if kill -0 "$p" 2>/dev/null; then
+			echo "stopping $who (pid $p) ..."
+			kill -TERM "$p" 2>/dev/null || true
+			i=0
+			while kill -0 "$p" 2>/dev/null && (( i < 20 )); do sleep 0.5; ((i++)); done
+			if kill -0 "$p" 2>/dev/null; then
+				echo "  still alive after 10 s — SIGKILL"
+				kill -KILL "$p" 2>/dev/null || true
+			fi
+		else
+			echo "$who: pid $p not running"
+		fi
+		rm -f "$pid"
+	done
+	echo "stopped."
+}
+
+# ------------------------------------------------------------- status ------
+cmd_status() {
+	load_conf
+	local who pid any=0
+	for who in p1 p2 server; do
+		pid="$STATE_DIR/$who.pid"
+		if [[ -f "$pid" ]] && kill -0 "$(cat "$pid")" 2>/dev/null; then
+			echo "$who: RUNNING (pid $(cat "$pid"))"
+			any=1
+		else
+			echo "$who: not running"
+		fi
+	done
+	if (( any )) && udp_port_open "$PORT"; then
+		echo "port $PORT: open (udp)"
+	elif (( any )); then
+		echo "port $PORT: closed"
+	fi
+}
+
+# ---------------------------------------------------------------- main -----
+case "${1:-}" in
+	list)   cmd_list ;;
+	start)  shift; cmd_start "$@" ;;
+	stop)   cmd_stop ;;
+	status) cmd_status ;;
+	*)
+		sed -n '3,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+		exit 1
+		;;
+esac

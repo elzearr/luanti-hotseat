@@ -1,0 +1,128 @@
+# luanti-hotseat
+
+Two players, one machine: **start one server, launch Luanti twice with the
+right options.** Each client gets its own player identity (separate `HOME`)
+and its own isolated input devices — player 1's gamepad drives client 1,
+player 2's gamepad drives client 2. Two monitors = one client per screen;
+one wide screen = side-by-side windows.
+
+Part of the Luanti local-multiplayer setup, alongside:
+
+- **luanti-engine** — the engine fork with gamepad menu navigation (FocusNavigator)
+- **padpuppet** — the virtual-gamepad test harness used to verify the navigation
+
+## How it works
+
+```
+                    ┌─────────────────────────────┐
+                    │  luanti --server  (port)    │  HOME=…/server
+                    │  world auto-created         │
+                    └──────────┬──────────────────┘
+                 loopback UDP  │
+            ┌──────────────────┴──────────────────┐
+            ▼                                     ▼
+ ┌──────────────────────┐             ┌──────────────────────┐
+ │ luanti client (P1)   │             │ luanti client (P2)   │
+ │ HOME=…/p1            │             │ HOME=…/p2            │
+ │ --name Player1       │             │ --name Player2       │
+ │ LD_PRELOAD shim:     │             │ LD_PRELOAD shim:     │
+ │  blocks P2's devices │             │  blocks P1's devices │
+ └──────────────────────┘             └──────────────────────┘
+```
+
+Three mechanisms, all proven on this machine:
+
+1. **Server + two clients.** One dedicated server process on loopback; both
+   clients join it with `--address 127.0.0.1 --port <PORT> --name <name>`.
+   The server creates the world on first start (games are exposed to every
+   HOME via a symlink to `~/.minetest/games`).
+2. **Hard input isolation.** `lib/block_input_dev.so` (vendored copy of the
+   `block_input_dev.c` shim from `~/.local/bin`) is `LD_PRELOAD`ed into each
+   client with `BLOCK_INPUT_NAMES=<substrings>`; the shim refuses `open()`
+   on matching `/dev/input/*` and `/dev/hidraw*` nodes, so SDL never sees the
+   other player's devices. Verified with padpuppet's `sdl_test.py`:
+   blocked name → `joysticks visible: 0`; unrelated name → pad survives.
+   `SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1` lets each client read its pad
+   even when its window is not focused.
+3. **Keyboard/mouse follow window focus.** X11/Wayland deliver kbd/mouse only
+   to the focused window, so the two players share keyboard/mouse through
+   focus alone; pads are the hard-isolated part. To make a pad-only client,
+   also block the keyboard/mouse names (see `list` output) in that player's
+   `BLOCKS`.
+
+## Quick start
+
+```sh
+cd ~/Projects/luanti-hotseat
+make                          # build lib/block_input_dev.so (once)
+
+./luanti-hotseat list         # monitors + input device names
+# → fill P1_BLOCKS / P2_BLOCKS / GAME / names in hotseat.conf
+
+./luanti-hotseat start --dry-run   # review the exact commands
+./luanti-hotseat start             # server + both clients
+./luanti-hotseat status
+./luanti-hotseat stop              # pidfile-only shutdown (never pkill)
+```
+
+State (per-player HOMEs, logs, pidfiles) lives under
+`~/.config/luanti-hotseat/` by default. Nothing outside it is touched.
+
+## Configuration (`hotseat.conf`)
+
+| Key | Meaning |
+|---|---|
+| `LUANTI_BIN` | `luanti` (system 5.18.1) or a dev build path |
+| `GAME` | **required** — game id (`luanti --gameid list`); the dedicated server refuses to start without it |
+| `WORLD` | world name under the server's HOME; auto-created on first start; empty = no world arg |
+| `PORT` | loopback UDP port (default 30000) |
+| `MODE` | `server` (default: one server, two clients) or `host` (P1 hosts singleplayer, P2 joins) |
+| `P1_NAME` / `P2_NAME` | player names used when joining |
+| `P1_BLOCKS` / `P2_BLOCKS` | colon-separated case-insensitive substrings of device names hidden from that client — put the OTHER player's pad names here (list every name variant; one pad can appear as both `GameSir …` and `Microsoft X-Box 360 pad`) |
+| `STATE_DIR` | where per-player HOMEs/logs/pidfiles go |
+| `POST_LAUNCH` | optional command run after both clients are up (e.g. a window-placement helper) |
+
+## Placement (monitors)
+
+KWin (Wayland) ignores position requests from clients, so arrange windows
+once per session:
+
+- **Two monitors:** move each window to its screen (window menu / Meta+drag),
+  or set a KWin window rule per client (System Settings → Window Management).
+  A rule keyed on the window title/class persists across restarts.
+- **One wide screen** (current setup: 3440×1440): side-by-side windowed
+  clients work as-is.
+- `POST_LAUNCH` runs after both clients are up — plug in a window-mover there
+  if you install `wmctrl`/`xdotool` later.
+- `./luanti-hotseat list` shows the xrandr view; note it is the Xwayland view
+  under KWin Wayland.
+
+## Safety rules (from the padpuppet harness)
+
+- One instance per player HOME — `start` refuses while a pidfile is alive.
+- `stop` kills ONLY pids recorded in our pidfiles; never `pkill luanti`.
+- Bounded lifetimes for test launches; logs under `STATE_DIR`.
+
+## Verification done (2026-12-29)
+
+- Shim isolation: `sdl_test.py` with `BLOCK_INPUT_NAMES="X-Box 360"` →
+  `joysticks visible: 0`; with an unrelated name → pad visible and openable.
+- Server: dedicated server with throwaway HOME creates the Mineclonia world,
+  opens the UDP port (<1 s), zero errors, clean SIGTERM shutdown.
+- `wait_port` detects the UDP listener via `ss` (Luanti is UDP-only — TCP
+  probes never match; log-line fallback included).
+- `list`, `start --dry-run` (both modes), `status`, `stop` exercised.
+- NOT yet exercised: two simultaneous GUI clients on real pads — needs the
+  CEO at the keyboard (connect both pads, fill BLOCKS, `start`).
+
+## Troubleshooting
+
+- **`Game "…" not found`** — the HOME has no games; `start` symlinks
+  `~/.minetest/games` into each HOME automatically. If you moved games, fix
+  the source dir or the symlink.
+- **P2 never joins** — check `~/.config/luanti-hotseat/p1.log` (host mode) or
+  `server.log`; the server must log `listening on` before clients join.
+- **A pad is visible to both clients** — the BLOCKS value misses a name
+  variant of that pad; run `list` and block every variant.
+- **A pad is invisible to its own client** — you blocked too much; BLOCKS
+  must contain only the OTHER player's devices.
