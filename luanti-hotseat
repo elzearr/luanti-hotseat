@@ -88,6 +88,28 @@ udp_port_open() { # udp_port_open <port>
 	command -v ss >/dev/null 2>&1 && ss -lunH "sport = :$1" 2>/dev/null | grep -q .
 }
 
+# Launch a process detached from the launcher's process group, so it survives
+# the launcher shell exiting (or being reaped). setsid + a child-side pidfile
+# write keeps `stop`/`status` accurate ($! would be setsid's, not the child's).
+launch_detached() { # launch_detached <pidfile> <logfile> -- cmd args...
+	local pidfile="$1" log="$2"; shift 2
+	[[ "${1:-}" == "--" ]] && shift
+	if command -v setsid >/dev/null 2>&1; then
+		rm -f "$pidfile"
+		setid_wrapper "echo \$\$ > '$pidfile'; shift; exec \"\$@\"" "$pidfile" "$@" >>"$log" 2>&1 &
+		local i=0
+		while [[ ! -s "$pidfile" ]] && (( i < 30 )); do sleep 0.1; i=$((i + 1)); done
+		[[ -s "$pidfile" ]] || { echo "luanti-hotseat: failed to get pid from $pidfile" >&2; return 1; }
+	else
+		echo "luanti-hotseat: warning: setsid missing — child shares launcher's process group" >&2
+		"$@" >>"$log" 2>&1 &
+		echo $! > "$pidfile"
+	fi
+}
+
+# wrapper: bash -c with a fixed script and positional args
+setid_wrapper() { bash -c "$1" _ "${@:2}"; }
+
 # Luanti's game protocol is UDP-only — /dev/tcp probes never match. Check a
 # UDP listener via ss; fall back to the server's "listening on" log line.
 wait_port() { # wait_port <port> <logfile> <timeout_s>
@@ -100,7 +122,7 @@ wait_port() { # wait_port <port> <logfile> <timeout_s>
 			return 0
 		fi
 		sleep 0.5
-		((i++))
+		i=$((i + 1))
 	done
 	return 1
 }
@@ -162,7 +184,7 @@ cmd_start() {
 	[[ -n "$P2_BLOCKS" ]] && p2_env+=(LD_PRELOAD="$shim" BLOCK_INPUT_NAMES="$P2_BLOCKS")
 
 	# ---- per-player args ----------------------------------------------------
-	local p1_args p2_args=(--address 127.0.0.1 --port "$PORT" --name "$P2_NAME")
+	local p1_args p2_args=(--go --address 127.0.0.1 --port "$PORT" --name "$P2_NAME")
 	if [[ "$MODE" == "host" ]]; then
 		p1_args=(--name "$P1_NAME" --port "$PORT")
 		if [[ -n "$WORLD" ]]; then
@@ -170,7 +192,10 @@ cmd_start() {
 		fi
 		[[ -n "$GAME" ]] && p1_args+=(--gameid "$GAME")
 	else
-		p1_args=(--address 127.0.0.1 --port "$PORT" --name "$P1_NAME")
+		# --go skips the main menu: without it the GUI menu data overwrites
+		# start_data (name from the fresh HOME config = empty) and the CLI
+		# --address/--name flow never runs.
+		p1_args=(--go --address 127.0.0.1 --port "$PORT" --name "$P1_NAME")
 	fi
 
 	# ---- launch --------------------------------------------------------------
@@ -182,9 +207,8 @@ cmd_start() {
 		echo "== starting dedicated server"
 		printf '  + HOME=%s %s %s\n' "$STATE_DIR/server" "$LUANTI_BIN" "${srv_args[*]}"
 		if (( ! dry )); then
-			env "HOME=$STATE_DIR/server" "$LUANTI_BIN" "${srv_args[@]}" \
-				>"$STATE_DIR/server.log" 2>&1 &
-			echo $! > "$STATE_DIR/server.pid"
+			launch_detached "$STATE_DIR/server.pid" "$STATE_DIR/server.log" -- \
+				env "HOME=$STATE_DIR/server" "$LUANTI_BIN" "${srv_args[@]}"
 			echo "   server pid $(cat "$STATE_DIR/server.pid") (log: $STATE_DIR/server.log)"
 			echo "   waiting for port $PORT ..."
 			wait_port "$PORT" "$STATE_DIR/server.log" 90 || {
@@ -205,8 +229,8 @@ cmd_start() {
 		return 0
 	fi
 
-	env "${p1_env[@]}" "$LUANTI_BIN" "${p1_args[@]}" >"$STATE_DIR/p1.log" 2>&1 &
-	echo $! > "$STATE_DIR/p1.pid"
+	launch_detached "$STATE_DIR/p1.pid" "$STATE_DIR/p1.log" -- \
+		env "${p1_env[@]}" "$LUANTI_BIN" "${p1_args[@]}"
 	echo "   P1 pid $(cat "$STATE_DIR/p1.pid") (log: $STATE_DIR/p1.log)"
 
 	if [[ "$MODE" == "host" && -n "$WORLD" ]]; then
@@ -216,12 +240,14 @@ cmd_start() {
 			exit 1; }
 	fi
 
-	env "${p2_env[@]}" "$LUANTI_BIN" "${p2_args[@]}" >"$STATE_DIR/p2.log" 2>&1 &
-	echo $! > "$STATE_DIR/p2.pid"
+	launch_detached "$STATE_DIR/p2.pid" "$STATE_DIR/p2.log" -- \
+		env "${p2_env[@]}" "$LUANTI_BIN" "${p2_args[@]}"
 	echo "   P2 pid $(cat "$STATE_DIR/p2.pid") (log: $STATE_DIR/p2.log)"
 
 	echo
 	echo "== hotseat up."
+	[[ "$MODE" == "server" ]] && \
+		echo "   server: headless (no window by design) — logs: $STATE_DIR/server.log"
 	echo "   P1: $P1_NAME  (blocked inputs: '${P1_BLOCKS:-none}')"
 	echo "   P2: $P2_NAME  (blocked inputs: '${P2_BLOCKS:-none}')"
 	echo
@@ -248,7 +274,7 @@ cmd_stop() {
 			echo "stopping $who (pid $p) ..."
 			kill -TERM "$p" 2>/dev/null || true
 			i=0
-			while kill -0 "$p" 2>/dev/null && (( i < 20 )); do sleep 0.5; ((i++)); done
+			while kill -0 "$p" 2>/dev/null && (( i < 20 )); do sleep 0.5; i=$((i + 1)); done
 			if kill -0 "$p" 2>/dev/null; then
 				echo "  still alive after 10 s — SIGKILL"
 				kill -KILL "$p" 2>/dev/null || true
